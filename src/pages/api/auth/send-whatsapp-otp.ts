@@ -16,7 +16,7 @@ import { normalizeIndianMobile } from "@/utils/mobile";
 //  - Meta's error code is translated into a reason the user/admin can act on,
 //    and the full response is logged ("WHATSAPP OTP …") for the server logs.
 //
-// Note: a returned message id means WhatsApp *accepted* the message, not that
+// Note: a returned message/queue id means it was *accepted*, not that
 // the phone received it. Later delivery failures (number not on WhatsApp,
 // template paused, etc.) are only reported to Packvibe's delivery webhook/
 // dashboard — check there when this says "sent" but nothing arrives.
@@ -82,8 +82,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     await Otp.deleteMany({ mobile });
     await Otp.create({ mobile, otp, expire: new Date(Date.now() + 5 * 60 * 1000) });
 
+    // Exactly the payload that worked before the Nov 23 rewrite — Packvibe
+    // queues the message and builds the Meta request itself, so no
+    // messaging_product here (it's Packvibe's job; adding it is untested).
     const payload = {
-      messaging_product: "whatsapp",
       to: `91${mobile}`,
       recipient_type: "individual",
       type: "template",
@@ -115,8 +117,23 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       result = { message: raw.slice(0, 300) };
     }
 
-    const messageId = result?.messages?.[0]?.id || result?.message_id || result?.data?.messages?.[0]?.id;
-    const accepted = response.ok && !result?.error && !!messageId;
+    // Packvibe does NOT answer in Meta's shape. Confirmed live (2026-11-27):
+    //   200 {"messaging_channel":"whatsapp","message":{"queue_id":"…","message_status":"queued"}}
+    // Requiring Meta's messages[0].id rejected every real send, deleted the
+    // OTP and showed the user an error. Accept Packvibe's queue_id too (and
+    // Meta's id, in case Packvibe ever passes Meta's response through).
+    const packvibeStatus = String(result?.message?.message_status || "").toLowerCase();
+    const messageId =
+      result?.messages?.[0]?.id ||
+      result?.message_id ||
+      result?.data?.messages?.[0]?.id ||
+      result?.message?.queue_id ||
+      result?.message?.id;
+    const accepted =
+      response.ok &&
+      !result?.error &&
+      !!messageId &&
+      !["failed", "rejected", "error"].includes(packvibeStatus);
 
     console.log("WHATSAPP OTP", {
       to: `91${mobile.slice(0, 2)}******${mobile.slice(-2)}`,

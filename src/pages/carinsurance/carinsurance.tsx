@@ -46,6 +46,54 @@ function Carinsurance() {
   const [selectedFuel, setSelectedFuel] = useState<string | null>(null);
 
   const [rcDetails, setRcDetails] = useState<any>(null);
+  const [isNewCar, setIsNewCar] = useState(false);
+
+  // RC-shaped record for the manual flow (same fields /api/vahan/4w/rc-check
+  // returns), so CarInfoDialog -> buildCarQuoteInput can quote it.
+  const buildManualRc = (v: {
+    carNumber: string;
+    brand: string;
+    model: string;
+    variant: string;
+    fuel: string;
+    year: number | null;
+    rto: string;
+  }) => {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const now = new Date();
+    const regNo = isNewCar ? "" : v.carNumber.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    // From the cleaned number when there is one ("GJ-01-AB-1234" -> GJ01;
+    // the typed text's first 4 chars would be "GJ-0"), else the picked RTO.
+    const rto = (regNo ? regNo.slice(0, 4) : String(v.rto || ""))
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "");
+    // dd-mm-yyyy like the RC lookup. New car: today. Used car: only the year
+    // is known, so assume mid-year (01-07) rather than 1 Jan.
+    const regDate = isNewCar
+      ? `${pad(now.getDate())}-${pad(now.getMonth() + 1)}-${now.getFullYear()}`
+      : v.year
+      ? `01-07-${v.year}`
+      : "";
+    return {
+      manual: true,
+      isNew: isNewCar,
+      reg_no: regNo,
+      reg_date: regDate,
+      rto_code: rto,
+      vehicle_manufacturer_name: v.brand,
+      // model + variant together: the Zuno chain finds the model inside it
+      // and then the exact variant the customer picked
+      model: `${v.model} ${v.variant}`.trim(),
+      type: v.fuel,
+      vehicle_cubic_capacity: "",
+      body_type: "",
+      engine: "",
+      chassis: "",
+      owner_name: "",
+      pincode: "",
+      raw: {},
+    };
+  };
 
   // FIXED LOCATION
   const [selectedLocation,setSelectedLocation] =
@@ -90,6 +138,9 @@ return;
 
 
 setLoading(true);
+
+// Drop any previous vehicle's RC so a failed lookup can't quote the old car.
+setRcDetails(null);
 
 
 try{
@@ -454,6 +505,7 @@ onClick={handleRCVerify}
 }}
           onSelectYear={(year:string)=>{
 
+ setIsNewCar(year==="Brand New Car");
  if(year==="Brand New Car"){
    setSelectedYear(new Date().getFullYear());
  }
@@ -600,6 +652,25 @@ selectedLocation={selectedLocation}
           onBackToModel={() => setStep("selectfueltype")}
           onSelectVariant={(variant) => {
             setSelectedVariant(variant);
+
+            // Manual flow (RC lookup failed, or "Brand new car"): there is
+            // no RC record, which used to block the quote with "Vehicle data
+            // not found". Build one from what the customer picked — brand,
+            // model and variant come from Zuno's own catalog, so the quote
+            // chain (buildCarQuoteInput) matches them exactly.
+            if (!rcDetails || rcDetails.manual) {
+              setRcDetails(
+                buildManualRc({
+                  carNumber,
+                  brand: selectedBrand || "",
+                  model: selectedModel || "",
+                  variant,
+                  fuel: selectedFuel || "",
+                  year: selectedYear,
+                  rto: selectedLocation?.rto || "",
+                })
+              );
+            }
 
             setStep("vehicleInfo");
           }}

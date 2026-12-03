@@ -55,12 +55,19 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     } = req.body;
 
     // ✅ KEEP EXISTING VALIDATION LOGIC
-    if (
-      !firstName || !lastName || !email || !phone || !managerId || !password ||
-      !pinCode || !city || !district || !state || !category
-    ) {
-      console.log("some field is missing");
-      return res.status(400).json({ message: 'Missing required fields' });
+    const required: Record<string, unknown> = {
+      firstName, lastName, email, phone, managerId, password,
+      pinCode, city, district, state, category,
+    };
+    const missing = Object.keys(required).filter(
+      (k) => !String(required[k] ?? '').trim()
+    );
+    if (missing.length) {
+      console.log("createmanager: missing fields ->", missing.join(', '));
+      return res.status(400).json({
+        message: `Missing required fields: ${missing.join(', ')}`,
+        missing,
+      });
     }
 
     let assignedToId = null;

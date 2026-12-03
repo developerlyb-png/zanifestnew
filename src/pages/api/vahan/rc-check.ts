@@ -1,5 +1,6 @@
-import type { NextApiRequest, NextApiResponse } from "next";
+import type { NextApiRequest, NextApiResponse } from "next";
 import { friendlyMessage, errorStatus } from "@/utils/friendlyError";
+import { resolveVahanRecord } from "@/lib/vahanRecord";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -14,6 +15,8 @@ async function callRechargeKit(rcNo: string) {
         Authorization: `Bearer ${process.env.RECHARGEKIT_TOKEN}`,
       },
       body: JSON.stringify({ rc_no: rcNo, partner_request_id: partnerReqId }),
+      // Don't hang when RechargeKit is down — Fastlane fallback takes over.
+      signal: AbortSignal.timeout(15000),
     }
   );
   const data = await submitRes.json();
@@ -41,38 +44,50 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     let partnerReqId = "";
 
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      const result = await callRechargeKit(cleanNumber);
-      data = result.data;
-      partnerReqId = result.partnerReqId;
+      try {
+        const result = await callRechargeKit(cleanNumber);
+        data = result.data;
+        partnerReqId = result.partnerReqId;
+      } catch (err: any) {
+        // Network error / timeout / non-JSON — RechargeKit is down, not just
+        // flaky. Skip the retry and go straight to Fastlane.
+        console.log(`BIKE VAHAN ATTEMPT ${attempt} FAILED`, err?.message || err);
+        data = { status: 0, msg: `RechargeKit unavailable: ${err?.message || err}` };
+        break;
+      }
       console.log(`BIKE VAHAN ATTEMPT ${attempt} status=${data.status} msg=${data.msg}`, data);
 
       if (data.status === 1 || data.status === 2) break; // success or genuinely pending
       if (attempt < MAX_ATTEMPTS) await sleep(1500); // transient failure — retry fresh
     }
 
-    // Pending — return the orderid so we can check status separately
-    if (data.status === 2) {
-      return res.status(202).json({
-        success: false,
-        pending: true,
-        message: "RC verification is processing. Please try again in a moment.",
-        orderid: data.orderid,
-        partnerReqId,
-      });
-    }
-
-    // RechargeKit nests the actual RC record two levels under cardData
-    // (cardData.data.result) — confirmed against a real response. cardData.result
-    // (one level shallower) is never populated, so checking that always failed.
-    const record = data.cardData?.data?.result;
-
-    // Hard failure (still failing after a retry)
-    if (data.status !== 1 || !record) {
-      return res.status(400).json({
-        success: false,
-        message: data.msg || data.message || "RC not found",
-        raw: data,
-      });
+    // RechargeKit record (old nested cardData.data.result or new flat
+    // cardData shape) first; Fastlane fills missing cc/pincode, or replaces
+    // it entirely when RechargeKit failed. See src/lib/vahanRecord.ts.
+    const resolved = await resolveVahanRecord(cleanNumber, data);
+    let record: any = null;
+    let source = "";
+    if (resolved.ok) {
+      record = resolved.record;
+      source = resolved.source;
+      console.log(`VAHAN 2W ${cleanNumber} source=${source}`);
+    } else {
+      if (data?.status === 2) {
+        // Pending on RechargeKit and Fastlane had nothing — return the orderid
+        return res.status(202).json({
+          success: false,
+          pending: true,
+          message: "RC verification is processing. Please try again in a moment.",
+          orderid: data.orderid,
+          partnerReqId,
+        });
+      } else {
+        return res.status(400).json({
+          success: false,
+          message: data?.cardData?.message || data?.msg || data?.message || resolved.message || "RC not found",
+          raw: { rechargekit: data, fastlane: resolved.fastlaneRaw },
+        });
+      }
     }
 
     const vehicle = record.vehicle_details || {};
@@ -81,6 +96,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
     return res.status(200).json({
       success: true,
+      source,
       vehicle: {
         number: registration.rc_number || cleanNumber,
         brand: vehicle.maker,
@@ -89,8 +105,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         engine: vehicle.engine_number,
         chassis: vehicle.chassis_number,
         // Frontend reads this as "<month>/<year>" and splits on "/" for the year.
-        year: vehicle.manufactured_date
+        year: vehicle.manufactured_date?.year
           ? `${vehicle.manufactured_date.month}/${vehicle.manufactured_date.year}`
+          : vehicle.registration_date
+          ? `/${String(vehicle.registration_date).slice(0, 4)}`
           : "",
         rto: registration.registered_at,
         cc: vehicle.cubic_capacity,
@@ -110,7 +128,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         pincode:
           (String(owner.present_address || "").match(/\b(\d{6})\b/) ||
             String(owner.permanent_address || "").match(/\b(\d{6})\b/) ||
-            [])[1] || "",
+            [])[1] || owner.pincode || "",
       },
     });
   } catch (error: any) {

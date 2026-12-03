@@ -187,10 +187,19 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       data: result,
     });
   } catch (error: any) {
-    console.log("SBI 4W QUICK QUOTE ERROR", error.response?.data || error.message);
-    return res.status(500).json({
+    const status = error.response?.status;
+    const data = error.response?.data;
+    console.log("SBI 4W QUICK QUOTE ERROR", status, data || error.message);
+    // SBI's API gateway answers {httpCode, httpMessage, moreInformation} —
+    // e.g. 429 "Rate Limit exceeded" on UAT. Give the page a readable reason.
+    const message =
+      status === 429 || String(data?.httpCode) === "429"
+        ? "SBI is receiving too many requests right now. Please try again in a minute."
+        : data?.moreInformation || data?.httpMessage || data?.message || error.message;
+    return res.status(status && status >= 400 ? status : 500).json({
       success: false,
-      error: error.response?.data || error.message,
+      message,
+      error: data || error.message,
     });
   }
 }

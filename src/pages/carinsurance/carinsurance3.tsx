@@ -88,13 +88,50 @@ const ADDON_CATALOG = [
   },
 ];
 
-// Where a Zuno addon and an SBI coverage code are confirmed to be the same
-// real cover (by SBI's own field names / officially-listed addon names),
-// toggling the shared checkbox updates both insurers together. Codes not
-// listed here have no confirmed SBI equivalent yet, so they stay Zuno-only.
+// SBI 4W ProductElementCode -> cover name, from SBI's coverage code sheet.
+// (C101110 "Tyre & Rim Guard" is struck out in the sheet — C101098
+// "Tyre & Rim Secure" replaces it.)
+const SBI_COVERAGE_LABELS: Record<string, string> = {
+  C101064: "Own Damage",
+  C101065: "Legal Liability to Third Party",
+  C101066: "PA Cover",
+  C101067: "Return to Invoice",
+  C101068: "Protection of NCB",
+  C101069: "Basic Roadside Assistance",
+  C101070: "Enhanced PA Cover",
+  C101071: "Hospital Cash Cover",
+  C101072: "Depreciation Reimbursement",
+  C101073: "Key Replacement Cover",
+  C101074: "Inconvenience Allowance",
+  C101075: "Loss of Personal Belongings",
+  C101079: "Towing Charges Cover",
+  C101089: "Emergency Medical Expense",
+  C101094: "Professional Fees for App Restoration",
+  C101095: "Vehicle Replacement Edge Cover",
+  C101096: "Wall Charger & Accessories Cover",
+  C101097: "Battery Guard",
+  C101098: "Tyre & Rim Secure",
+  C101108: "Engine Guard",
+  C101109: "EMI Protector",
+  C101110: "Tyre & Rim Guard",
+  C101111: "Cover for Consumables",
+  GOFLEXI: "Go-Smart Flexi Cover",
+};
+const sbiCoverageLabel = (code: string) =>
+  SBI_COVERAGE_LABELS[code] || `Additional Cover (${code})`;
+
+// Filter card (Zuno addon name) -> the SBI code for the same cover, matched
+// by name from SBI's code sheet. Selecting a card applies it to BOTH
+// insurers; SBI codes not listed here get their own named card.
 const ZUNO_TO_SBI_ADDON_MAP: Record<string, string> = {
-  "Zero Depreciation": "C101072",
-  "Basic Road Assistance": "C101069",
+  "Zero Depreciation": "C101072", // Depreciation Reimbursement
+  "Basic Road Assistance": "C101069", // Basic Roadside Assistance
+  "Engine Protect": "C101108", // Engine Guard
+  "Consumable Cover": "C101111", // Cover for Consumables
+  "Key Replacement": "C101073", // Key Replacement Cover
+  "Return To Invoice": "C101067", // Return to Invoice
+  "Loss of Personal Belongings": "C101075", // Loss of Personal Belongings
+  "Protection of NCB": "C101068", // Protection of NCB
 };
 
 const DEFAULT_VISIBLE_ADDONS = 5;
@@ -269,15 +306,18 @@ const CarInsurance3 = () => {
     n == null ? "--" : "₹" + Math.round(Number(n)).toLocaleString("en-IN");
 
   const toggleDraftAddon = (key: string) => {
+    const nowSelected = !draftAddons.includes(key);
     setDraftAddons((prev) =>
-      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+      nowSelected ? [...prev.filter((k) => k !== key), key] : prev.filter((k) => k !== key)
     );
-    // Keep SBI's matching draft selection in sync when this addon is a
-    // confirmed shared cover (e.g. Zero Depreciation, Roadside Assistance).
+    // Same cover on SBI (matched by name) follows the card's new state —
+    // set, not flipped, so the two insurers can never drift apart.
     const sbiCode = ZUNO_TO_SBI_ADDON_MAP[key];
     if (sbiCode && sbiAddonCodes.includes(sbiCode)) {
       setSbiDraftAddons((prev) =>
-        prev.includes(sbiCode) ? prev.filter((c) => c !== sbiCode) : [...prev, sbiCode]
+        nowSelected
+          ? [...prev.filter((c) => c !== sbiCode), sbiCode]
+          : prev.filter((c) => c !== sbiCode)
       );
     }
   };
@@ -314,8 +354,12 @@ const CarInsurance3 = () => {
         }
       );
 
+      // Only re-quote SBI when its own addon selection actually changed —
+      // each call counts against SBI's rate limit.
       const sbiUpdate =
-        sbiQuote?.success && sbiIdv != null
+        sbiQuote?.success &&
+        sbiIdv != null &&
+        !sameAddonSet(sbiDraftAddons, sbiSelectedAddons)
           ? requoteSbi(
               sbiIdv,
               sbiAddonCodes.filter((c) => !sbiDraftAddons.includes(c))
@@ -336,18 +380,6 @@ const CarInsurance3 = () => {
 
   const addonLabel = (key: string) =>
     ADDON_CATALOG.find((a) => a.key === key)?.label || key;
-
-  // Only codes we can confidently identify from SBI's own sample field names
-  // get a specific label — everything else shows plainly as "Additional
-  // Cover" with its real premium rather than a guessed/fake benefit name.
-  const SBI_COVERAGE_LABELS: Record<string, string> = {
-    C101064: "Own Damage Cover",
-    C101065: "Third-Party Liability",
-    C101066: "Personal Accident Cover",
-    C101069: "Roadside Assistance",
-    C101072: "Zero Depreciation Cover",
-  };
-  const sbiCoverageLabel = (code: string) => SBI_COVERAGE_LABELS[code] || `Additional Cover (${code})`;
 
   const isCustomIdv =
     plan && defaultIdv != null && Number(plan.idv) !== defaultIdv;
@@ -396,17 +428,24 @@ const CarInsurance3 = () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...quoteInput, overrideIdv: idvOverride, excludeAddonCodes }),
     });
-    const data = await res.json();
-    const updated = { insurer: "SBI", success: !!data.success, response: data };
-    setSbiQuote(updated);
-    localStorage.setItem("selectedQuoteSbi", JSON.stringify(updated));
+    const data = await res.json().catch(() => ({}));
     if (!data.success) {
-      throw new Error(
+      // Keep the last good SBI quote on screen — a failed re-quote (e.g. SBI
+      // UAT's 429 rate limit) must not turn the card into "not available".
+      const reason =
+        data.message ||
         data.error?.messages?.[0]?.message ||
-          data.error?.message ||
-          `SBI couldn't price this selection at IDV ${inr(idvOverride)} — it may be outside their allowed IDV range`
+        data.error?.message ||
+        data.error?.moreInformation;
+      throw new Error(
+        reason
+          ? `SBI couldn't update the quote: ${reason}`
+          : `SBI couldn't price this selection at IDV ${inr(idvOverride)} — it may be outside their allowed IDV range`
       );
     }
+    const updated = { insurer: "SBI", success: true, response: data };
+    setSbiQuote(updated);
+    localStorage.setItem("selectedQuoteSbi", JSON.stringify(updated));
     // Keep sbiIdv in sync with whatever IDV SBI actually priced against —
     // every caller (shared IDV dialog, recommended-IDV click, addon apply,
     // SBI's own IDV editor) relies on this being current.
@@ -554,7 +593,7 @@ const CarInsurance3 = () => {
                   <p>
                     <span
                       className={styles.editCar}
-                      onClick={() => router.push("/carinsurance")}
+                      onClick={() => router.push("/carinsurance/carinsurance")}
                     >
                       Edit Car
                     </span>
@@ -1240,7 +1279,7 @@ const CarInsurance3 = () => {
               </p>
               <button
                 className={styles.price}
-                onClick={() => router.push("/carinsurance")}
+                onClick={() => router.push("/carinsurance/carinsurance")}
               >
                 Search vehicle
               </button>

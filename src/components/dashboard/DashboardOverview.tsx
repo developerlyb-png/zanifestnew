@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AreaChart,
   Area,
@@ -32,6 +32,8 @@ import {
 } from "react-icons/fi";
 import s from "@/styles/components/dashboard/DashboardOverview.module.css";
 import { businessLineLabel, isTravelPolicy } from "@/utils/policyCategory";
+import BusinessBreakdown from "./BusinessBreakdown";
+import { computeCommission } from "@/utils/payInPayOutMatch";
 
 /**
  * recharts' responsive wrapper measures 0 inside this dashboard layout and
@@ -337,6 +339,21 @@ export default function DashboardOverview({
 }) {
   const [period, setPeriod] = useState<Period>("30d");
 
+  // Pay-In/Pay-Out rules, so "Commission Earned" uses the same figure as the
+  // Commission page and the Business Breakdown below (rule pay-in, falling
+  // back to the commission typed on the policy when no rule matches).
+  const [rules, setRules] = useState<any[]>([]);
+  useEffect(() => {
+    let alive = true;
+    fetch("/api/admin/commission-rules", { credentials: "include" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => alive && j?.success && setRules(j.rules || []))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   const data = useMemo(() => {
     const now = new Date();
     const cfg = PERIODS.find((p) => p.key === period)!;
@@ -384,7 +401,10 @@ export default function DashboardOverview({
         premium,
         policies: list.length,
         avg: list.length ? premium / list.length : 0,
-        commission: sum(list, (p) => Number(p.commissionAmount) || 0),
+        commission: sum(list, (p) => {
+          const r = computeCommission(p, rules);
+          return r.rule ? r.payInAmount : Number(p.commissionAmount) || 0;
+        }),
       };
     };
 
@@ -430,9 +450,8 @@ export default function DashboardOverview({
       renewalsOverdue: overdue.length,
       renewalsUpcoming: upcoming,
     };
-  }, [policies, period]);
+  }, [policies, period, rules]);
 
-  const recent = policies.slice(0, 6);
   const periodLabel = {
     "7d": "last 7 days",
     "30d": "last 30 days",
@@ -736,59 +755,8 @@ export default function DashboardOverview({
         </section>
       </div>
 
-      {/* ---------- recent ---------- */}
-      <section className={s.panel}>
-        <div className={s.panelHead}>
-          <div>
-            <h3 className={s.panelTitle}>Recent Policies</h3>
-            <p className={s.panelSub}>Latest entries across all channels</p>
-          </div>
-          <button type="button" className={s.linkBtn} onClick={() => onNavigate("policyDashboard")}>
-            View all policies <FiArrowRight size={12} />
-          </button>
-        </div>
-        {recent.length === 0 ? (
-          <p className={s.empty}>No policies yet.</p>
-        ) : (
-          <div className={s.tableScroll}>
-            <table className={s.table}>
-              <thead>
-                <tr>
-                  <th>Insured</th>
-                  <th>Insurer</th>
-                  <th>Line of Business</th>
-                  <th className={s.num}>Premium</th>
-                  <th>Status</th>
-                  <th>Date</th>
-                </tr>
-              </thead>
-              <tbody>
-                {recent.map((p) => {
-                  const tone = statusTone(p.status);
-                  const Icon = STATUS[tone].icon;
-                  return (
-                    <tr key={p._id}>
-                      <td>
-                        <div className={s.cellName}>{p.customer?.fullName || "—"}</div>
-                        {p.policyNumber && <div className={s.cellSub}>{p.policyNumber}</div>}
-                      </td>
-                      <td>{p.insurer || "—"}</td>
-                      <td>{businessLineLabel(p)}</td>
-                      <td className={s.num}>{premiumOf(p) ? inr(premiumOf(p)) : "—"}</td>
-                      <td>
-                        <span className={`${s.pill} ${s[`pill_${tone}`]}`}>
-                          <Icon size={12} /> {p.status || "—"}
-                        </span>
-                      </td>
-                      <td className={s.cellDate}>{p.createdAt ? new Date(p.createdAt).toLocaleDateString("en-GB") : "—"}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      {/* ---------- business breakdown (replaces the old Recent Policies list) ---------- */}
+      <BusinessBreakdown />
     </div>
   );
 }

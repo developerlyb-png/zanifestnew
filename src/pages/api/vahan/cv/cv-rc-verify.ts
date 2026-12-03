@@ -17,8 +17,9 @@
 // Either avoids extra verification hits. Confirm with RechargeKit whether
 // pending/duplicate attempts are billed on your plan.
 
-import type { NextApiRequest, NextApiResponse } from "next";
+import type { NextApiRequest, NextApiResponse } from "next";
 import { friendlyMessage } from "@/utils/friendlyError";
+import { resolveVahanRecord } from "@/lib/vahanRecord";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -39,6 +40,8 @@ async function callRechargeKit(rcNo: string) {
         rc_no: rcNo,
         partner_request_id: freshRequestId(), // MUST be unique per attempt
       }),
+      // Don't hang when RechargeKit is down — Fastlane fallback takes over.
+      signal: AbortSignal.timeout(15000),
     }
   );
   return response.json();
@@ -99,6 +102,49 @@ function normalizeRc(result: any) {
   };
 }
 
+// Unified VAHAN record (RechargeKit / Fastlane, see vahanRecord.ts) -> the
+// same normalized shape as normalizeRc().
+// Dates are ISO yyyy-mm-dd (zuno/cv full-quote parses registrationDate as ISO).
+function normalizeRecord(r: any) {
+  const v = r.vehicle_details || {};
+  const ins = r.insurance_details || {};
+  const permit = r.permit_details || {};
+  const fin = r.financer_details || {};
+  const reg = r.registration_details || {};
+  const own = r.owner_details || {};
+  return {
+    regNo: reg.rc_number,
+    ownerName: own.name,
+    makerDescription: v.maker,
+    makerModel: v.model,
+    vehicleClass: v.vehicle_class || v.vehicle_category,
+    vehicleCategory: v.vehicle_category,
+    fuelType: v.fuel_type,
+    registrationDate: v.registration_date,
+    registeredAt: reg.registered_at,
+    rtoCode: reg.rto_code,
+    addressDistrict: own.city,
+    addressCity: own.city,
+    addressState: own.state,
+    seatingCapacity: v.seating_capacity,
+    grossWeight: v.gross_vehicle_weight === "0" ? "" : v.gross_vehicle_weight,
+    unladenWeight: v.unladen_weight,
+    cubicCapacity: v.cubic_capacity != null ? String(v.cubic_capacity) : "",
+    bodyType: v.body_type,
+    insuranceUpto: ins.policy_expiry_date,
+    previousInsurer: ins.insurer,
+    previousPolicyNumber: ins.policy_number,
+    permitType: permit.permit_type,
+    isCommercial: permit.commercial,
+    chassisNumber: v.chassis_number,
+    engineNumber: v.engine_number,
+    rcStatus: reg.status,
+    blacklistStatus: reg.blacklist_status,
+    financed: fin.financer ? true : "",
+    rcFinancer: fin.financer,
+  };
+}
+
 export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse
@@ -127,7 +173,14 @@ export default async function handler(
     let data: any = null;
 
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      data = await callRechargeKit(rcNo); // fresh partner_request_id each time
+      try {
+        data = await callRechargeKit(rcNo); // fresh partner_request_id each time
+      } catch (err: any) {
+        // Network error / timeout / non-JSON — RechargeKit is down.
+        console.log(`RECHARGEKIT ATTEMPT ${attempt} FAILED`, err?.message || err);
+        data = { status: 0, msg: `RechargeKit unavailable: ${err?.message || err}` };
+        break;
+      }
       console.log(
         `RECHARGEKIT ATTEMPT ${attempt} status=${data.status} msg=${data.msg}`
       );
@@ -136,8 +189,35 @@ export default async function handler(
       if (attempt < MAX_ATTEMPTS) await sleep(4000);
     }
 
+    const card = data?.cardData;
+
+    // Legacy snake_case flat RechargeKit shape (reg_no, vehicle_manufacturer_name…)
+    // — keep reading it directly if RechargeKit ever answers that way again.
+    const legacy = card?.result?.reg_no ? card.result : card?.reg_no ? card : null;
+    if (data?.status === 1 && legacy) {
+      return res.status(200).json({
+        success: true,
+        source: "rechargekit",
+        data: normalizeRc(legacy),
+      });
+    }
+
+    // Current RechargeKit shapes (nested or new flat camelCase) first;
+    // Fastlane fills missing cc/pincode/GVW blanks, or replaces RechargeKit
+    // entirely when it failed / is pending / says "Source down".
+    const resolved = await resolveVahanRecord(rcNo, data);
+    if (resolved.ok) {
+      console.log(`VAHAN CV ${rcNo} source=${resolved.source}`);
+      return res.status(200).json({
+        success: true,
+        source: resolved.source,
+        data: normalizeRecord(resolved.record),
+      });
+    }
+    console.log("VAHAN CV: RechargeKit and Fastlane both failed", resolved.message);
+
     // Still pending after server-side retries — frontend can poll again
-    if (data.status === 2) {
+    if (data?.status === 2) {
       return res.status(200).json({
         success: false,
         pending: true,
@@ -146,20 +226,11 @@ export default async function handler(
       });
     }
 
-    if (data.status !== 1) {
-      // Genuine failure (invalid RC, not found, etc.)
-      return res.status(200).json({
-        success: false,
-        pending: false,
-        message: data.msg || "RC verification failed",
-      });
-    }
-
-    const result = data.cardData?.result || data.cardData || {};
-
+    // Genuine failure on both providers (invalid RC, not found, source down)
     return res.status(200).json({
-      success: true,
-      data: normalizeRc(result),
+      success: false,
+      pending: false,
+      message: card?.message || data?.msg || resolved.message || "RC verification failed",
     });
   } catch (error: any) {
     console.log("RC VERIFY ERROR", error.message);

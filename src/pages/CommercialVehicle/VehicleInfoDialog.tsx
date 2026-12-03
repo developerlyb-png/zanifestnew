@@ -124,31 +124,65 @@ const VehicleInfoDialog: React.FC<VehicleInfoDialogProps> = ({
   };
 
   // =====================
-  // SEND MOBILE OTP (DUMMY)
+  // SEND MOBILE OTP (WhatsApp, same API as the car/bike/health flows)
   // =====================
+  // This used to be a dummy (fixed "123456", no API call), so no WhatsApp
+  // message was ever sent from the CV flow.
   const sendMobileOtp = async () => {
-    const phone = mobile.replace(/\D/g, "").replace(/^91/, "");
-    if (phone.length !== 10) {
+    const phone = mobile.replace(/\D/g, "").replace(/^91(?=\d{10}$)/, "");
+    if (!/^[6-9]\d{9}$/.test(phone)) {
       alert("Enter valid mobile number");
       return;
     }
-    setTimeout(() => {
-      setShowMobileOtp(true);
-      console.log("DUMMY OTP : 123456");
-      alert("OTP sent on WhatsApp");
-    }, 500);
+    try {
+      const res = await fetch("/api/auth/send-whatsapp-otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mobile: phone }),
+      });
+      const data = await res.json().catch(() => ({}));
+      console.log("WHATSAPP RESPONSE", data);
+      if (res.ok && data.success) {
+        setShowMobileOtp(true);
+        alert("OTP sent on WhatsApp");
+      } else {
+        alert(data.message || "Could not send OTP. Please try again.");
+      }
+    } catch (error) {
+      console.log("WHATSAPP OTP ERROR", error);
+      alert("Could not send OTP. Please try again.");
+    }
   };
 
   // =====================
-  // VERIFY MOBILE OTP (DUMMY)
+  // VERIFY MOBILE OTP
   // =====================
   const verifyMobileOtp = async () => {
-    if (mobileOtp !== "123456") {
-      alert("Invalid OTP");
+    if (!mobileOtp.trim()) {
+      alert("Enter OTP");
       return;
     }
-    setMobileVerified(true);
-    alert("Mobile Verified");
+    try {
+      const res = await fetch("/api/auth/verify-whatsapp-otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mobile: mobile.replace(/\D/g, "").replace(/^91(?=\d{10}$)/, ""),
+          otp: mobileOtp.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      console.log("VERIFY MOBILE RESPONSE", data);
+      if (res.ok && data.success) {
+        setMobileVerified(true);
+        alert("Mobile Verified");
+      } else {
+        alert(data.message || "Invalid OTP");
+      }
+    } catch (error) {
+      console.log("VERIFY MOBILE ERROR", error);
+      alert("Invalid OTP");
+    }
   };
 
   // SEND EMAIL OTP

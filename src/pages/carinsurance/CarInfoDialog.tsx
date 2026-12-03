@@ -454,9 +454,21 @@ const VehicleInfoDialog: React.FC<VehicleInfoDialogProps> = ({
       if ((quoteInput as any).error) {
         console.log("CHAIN FALLBACK:", quoteInput);
 
+        const qi = quoteInput as any;
+        const vehicleName = [rcDetails?.vehicle_manufacturer_name, rcDetails?.model]
+          .filter(Boolean)
+          .join(" ");
+        const reasons: Record<string, string> = {
+          NO_MODELS: `We don't have a price list for this manufacturer${vehicleName ? ` (${vehicleName})` : ""} yet.`,
+          NO_MODEL_MATCH: `We couldn't find "${qi.rcModel || rcDetails?.model || "this model"}" in the insurer's car list.`,
+          NO_VARIANTS: `No variants are listed for ${qi.make || ""} ${qi.model || ""}.`,
+          NO_VARIANT_MATCH: `We couldn't match the exact variant of ${qi.make || ""} ${qi.model || ""}.`,
+          NO_RTO: "We couldn't match your RTO.",
+          NO_IDV: `The insurer has no IDV for ${qi.make || ""} ${qi.model || ""} ${qi.variant || ""} in your city.`,
+        };
         alert(
-          "Could not auto-match vehicle: " +
-            (quoteInput as any).error
+          (reasons[qi.error] || `Could not auto-match vehicle (${qi.error}).`) +
+            " Please contact support or try another vehicle."
         );
 
         setQuoteLoading(false);

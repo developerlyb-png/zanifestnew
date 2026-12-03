@@ -1,8 +1,9 @@
 import type {
  NextApiRequest,
  NextApiResponse
-} from "next";
+} from "next";
 import { friendlyMessage } from "@/utils/friendlyError";
+import { resolveVahanRecord } from "@/lib/vahanRecord";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -17,6 +18,9 @@ async function callRechargeKit(rcNo: string) {
         Authorization: `Bearer ${process.env.RECHARGEKIT_TOKEN}`,
       },
       body: JSON.stringify({ rc_no: rcNo, partner_request_id: partnerReqId }),
+      // RechargeKit sometimes goes down entirely — don't hang the user,
+      // give up and let the Fastlane fallback answer instead.
+      signal: AbortSignal.timeout(15000),
     }
   );
   const data = await response.json();
@@ -51,27 +55,38 @@ const MAX_ATTEMPTS = 2;
 let data: any = null;
 
 for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-  const result = await callRechargeKit(registrationNumber);
-  data = result.data;
+  try {
+    const result = await callRechargeKit(registrationNumber);
+    data = result.data;
+  } catch (err: any) {
+    // Network error / timeout / non-JSON — RechargeKit is down, not just
+    // flaky. Skip the retry and go straight to Fastlane.
+    console.log(`RECHARGEKIT ATTEMPT ${attempt} FAILED`, err?.message || err);
+    data = { status: 0, msg: `RechargeKit unavailable: ${err?.message || err}` };
+    break;
+  }
   console.log(`RECHARGEKIT ATTEMPT ${attempt} status=${data.status} msg=${data.msg}`, data);
 
   if (data.status === 1 || data.status === 2) break; // success or genuinely pending
   if (attempt < MAX_ATTEMPTS) await sleep(1500); // transient failure — retry fresh
 }
 
-// RechargeKit wraps the RC record: cardData.data.result holds owner,
-// vehicle, registration and insurance blocks, and currentCredit/creditUsed
-// sit beside it. Flatten to the field names the car flow already reads.
-const card = data.cardData || {};
-const record = card.data?.result;
-
-if (data.status !== 1 || card.error === true || !record) {
+// RechargeKit record (old nested or new flat shape) first; Fastlane fills
+// missing cc/pincode, or replaces it entirely when RechargeKit failed.
+// Every source yields the same record shape, so everything below (and the
+// rc.raw consumers downstream) works unchanged. See src/lib/vahanRecord.ts.
+const card = data?.cardData || {};
+const resolved = await resolveVahanRecord(registrationNumber, data);
+if (!resolved.ok) {
   return res.status(400).json({
     success: false,
-    message: card.data?.errorMessage || data.msg || data.message || "RC lookup failed",
-    raw: data
+    message: card.data?.errorMessage || card.message || data?.msg || data?.message || resolved.message || "RC lookup failed",
+    raw: { rechargekit: data, fastlane: resolved.fastlaneRaw }
   });
 }
+const record = resolved.record;
+const source = resolved.source;
+console.log(`VAHAN 4W ${registrationNumber} source=${source}`);
 
 const vehicle = record.vehicle_details || {};
 const registration = record.registration_details || {};
@@ -94,8 +109,9 @@ const rc = {
   engine: vehicle.engine_number || "",
   chassis: vehicle.chassis_number || "",
   owner_name: owner.name || "",
-  pincode: (String(owner.present_address || "").match(/\b(\d{6})\b/) || String(owner.permanent_address || "").match(/\b(\d{6})\b/) || [])[1] || "",
-  raw: record
+  pincode: (String(owner.present_address || "").match(/\b(\d{6})\b/) || String(owner.permanent_address || "").match(/\b(\d{6})\b/) || [])[1] || owner.pincode || "",
+  raw: record,
+  source
 };
 
 return res.status(200).json({
